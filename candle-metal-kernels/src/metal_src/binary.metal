@@ -211,3 +211,33 @@ init_boolean_binary(le, ble);
 init_boolean_binary(lt, blt);
 init_boolean_binary(ge, bge);
 init_boolean_binary(gt, bgt);
+
+template <typename T>
+METAL_FUNC void silu_mul(
+    constant size_t &dim,
+    device const T *gate,
+    device const T *up,
+    device T *output,
+    uint tid
+) {
+    if (tid >= dim) {
+        return;
+    }
+    T x = gate[tid];
+    T activated = x / (static_cast<T>(1) + exp(-x));
+    output[tid] = activated * up[tid];
+}
+
+#define SILU_MUL_OP(NAME, T)                       \
+kernel void NAME(                                  \
+    constant size_t &dim,                          \
+    device const T *gate,                          \
+    device const T *up,                            \
+    device T *output,                              \
+    uint tid [[ thread_position_in_grid ]]         \
+) {                                                \
+    silu_mul<T>(dim, gate, up, output, tid);       \
+}
+
+SILU_MUL_OP(silu_mul_f32, float)
+SILU_MUL_OP(silu_mul_f16, half)

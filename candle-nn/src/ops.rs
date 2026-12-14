@@ -46,6 +46,121 @@ pub fn swiglu(xs: &Tensor) -> Result<Tensor> {
     &xs[0].silu()? * &xs[1]
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SiluMul;
+
+impl candle::CustomOp2 for SiluMul {
+    fn name(&self) -> &'static str {
+        "silu-mul"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        fn inner<T: candle::WithDType + num_traits::Float>(
+            gate: &[T],
+            gate_layout: &Layout,
+            up: &[T],
+            up_layout: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            let (Some((g1, g2)), Some((u1, u2))) = (
+                gate_layout.contiguous_offsets(),
+                up_layout.contiguous_offsets(),
+            ) else {
+                candle::bail!("silu_mul requires contiguous inputs")
+            };
+            let dst: Vec<T> = gate[g1..g2]
+                .iter()
+                .zip(&up[u1..u2])
+                .map(|(&g, &u)| g / (T::one() + (-g).exp()) * u)
+                .collect();
+            Ok((
+                candle::WithDType::to_cpu_storage_owned(dst),
+                gate_layout.shape().clone(),
+            ))
+        }
+
+        use candle::backend::BackendStorage;
+        use CpuStorage as C;
+        match (s1, s2) {
+            (C::BF16(s1), C::BF16(s2)) => inner::<half::bf16>(s1, l1, s2, l2),
+            (C::F16(s1), C::F16(s2)) => inner::<half::f16>(s1, l1, s2, l2),
+            (C::F32(s1), C::F32(s2)) => inner::<f32>(s1, l1, s2, l2),
+            (C::F64(s1), C::F64(s2)) => inner::<f64>(s1, l1, s2, l2),
+            _ => candle::bail!("unsupported dtypes for silu_mul {:?}", s1.dtype()),
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        let device = s1.device();
+        let name = match (s1.dtype(), s2.dtype()) {
+            (DType::F32, DType::F32) => "silu_mul_f32",
+            (DType::F16, DType::F16) => "silu_mul_f16",
+            (dt1, dt2) => candle::bail!("silu_mul is not implemented for {dt1:?} {dt2:?}"),
+        };
+        let (Some((g1, _)), Some((u1, _))) = (l1.contiguous_offsets(), l2.contiguous_offsets())
+        else {
+            candle::bail!("silu_mul requires contiguous inputs")
+        };
+        let elem_count = l1.shape().elem_count();
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(elem_count, s1.dtype())
+            .with_label("silu_mul")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("silu_mul");
+        let size = s1.dtype().size_in_bytes();
+        candle_metal_kernels::call_silu_mul(
+            device.metal_device(),
+            &encoder,
+            device.kernels(),
+            name,
+            elem_count,
+            candle_metal_kernels::BufferOffset {
+                buffer: s1.buffer(),
+                offset_in_bytes: g1 * size,
+            },
+            candle_metal_kernels::BufferOffset {
+                buffer: s2.buffer(),
+                offset_in_bytes: u1 * size,
+            },
+            &output,
+        )
+        .map_err(candle::Error::wrap)?;
+        let storage = candle::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
+        Ok((storage, l1.shape().clone()))
+    }
+}
+
+pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    if gate.shape() != up.shape() {
+        candle::bail!(
+            "shape mismatch in silu_mul {:?} {:?}",
+            gate.shape(),
+            up.shape()
+        )
+    }
+    let fused = gate.device().is_metal() && matches!(gate.dtype(), DType::F32 | DType::F16);
+    if fused && gate.dtype() == up.dtype() && gate.is_contiguous() && up.is_contiguous() {
+        gate.apply_op2_no_bwd(up, &SiluMul)
+    } else {
+        gate.silu()? * up
+    }
+}
+
 struct Sigmoid;
 
 impl candle::CustomOp1 for Sigmoid {
@@ -682,6 +797,127 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
         )
     }
     xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
+}
+
+#[derive(Debug, Clone)]
+struct AddRmsNorm {
+    eps: f32,
+}
+
+impl candle::CustomOp3 for AddRmsNorm {
+    fn name(&self) -> &'static str {
+        "add-rms-norm"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _s1: &CpuStorage,
+        _l1: &Layout,
+        _s2: &CpuStorage,
+        _l2: &Layout,
+        _s3: &CpuStorage,
+        _l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("add-rms-norm is only fused on metal")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        let device = s1.device();
+        let name = match (s1.dtype(), s2.dtype(), s3.dtype()) {
+            (DType::F32, DType::F32, DType::F32) => "add_rmsnorm_f32",
+            (DType::F16, DType::F16, DType::F16) => "add_rmsnorm_f16",
+            (dt1, dt2, dt3) => {
+                candle::bail!("add_rms_norm is not implemented for {dt1:?} {dt2:?} {dt3:?}")
+            }
+        };
+        let (Some((o1, _)), Some((o2, _)), Some((o3, _))) = (
+            l1.contiguous_offsets(),
+            l2.contiguous_offsets(),
+            l3.contiguous_offsets(),
+        ) else {
+            candle::bail!("add_rms_norm requires contiguous inputs")
+        };
+        let last_dim = l1.dims()[l1.shape().rank() - 1];
+        let elem_count = l1.shape().elem_count();
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(2 * elem_count, s1.dtype())
+            .with_label("add_rms_norm")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("add_rms_norm");
+        let size = s1.dtype().size_in_bytes();
+        let offset = |buffer, start: usize| candle_metal_kernels::BufferOffset {
+            buffer,
+            offset_in_bytes: start * size,
+        };
+        candle_metal_kernels::call_add_rms_norm(
+            device.metal_device(),
+            &encoder,
+            device.kernels(),
+            name,
+            elem_count,
+            last_dim,
+            self.eps,
+            offset(s1.buffer(), o1),
+            offset(s2.buffer(), o2),
+            offset(s3.buffer(), o3),
+            &output,
+        )
+        .map_err(candle::Error::wrap)?;
+        let mut dims = vec![2];
+        dims.extend_from_slice(l1.dims());
+        let storage = candle::MetalStorage::new(output, device.clone(), 2 * elem_count, s1.dtype());
+        Ok((storage, Shape::from_dims(&dims)))
+    }
+}
+
+pub fn add_rms_norm(
+    xs: &Tensor,
+    residual: &Tensor,
+    alpha: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    if xs.shape() != residual.shape() {
+        candle::bail!(
+            "shape mismatch in add_rms_norm {:?} {:?}",
+            xs.shape(),
+            residual.shape()
+        )
+    }
+    let fused = xs.device().is_metal()
+        && matches!(xs.dtype(), DType::F32 | DType::F16)
+        && xs.dtype() == residual.dtype()
+        && xs.dtype() == alpha.dtype()
+        && xs.is_contiguous()
+        && residual.is_contiguous()
+        && alpha.is_contiguous();
+    if fused {
+        let hidden_size_alpha = alpha.dims1()?;
+        if xs.dim(D::Minus1)? != hidden_size_alpha {
+            candle::bail!(
+                "shape mismatch in add_rms_norm {:?} {:?}",
+                xs.shape(),
+                alpha.shape()
+            )
+        }
+        let both = xs.apply_op3_no_bwd(residual, alpha, &AddRmsNorm { eps })?;
+        Ok((both.get(0)?, both.get(1)?))
+    } else {
+        let sum = (xs + residual)?;
+        let normed = rms_norm(&sum, alpha, eps)?;
+        Ok((sum, normed))
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -238,6 +238,60 @@ pub fn call_rms_norm(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn call_add_rms_norm(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    kernel_name: &'static str,
+    length: usize,
+    elements_to_sum: usize,
+    eps: f32,
+    input: BufferOffset,
+    residual: BufferOffset,
+    alpha: BufferOffset,
+    output: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, Source::Reduce, kernel_name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "add_rms_norm {kernel_name} length={length} elements_to_sum={elements_to_sum}"
+    );
+
+    set_params!(
+        encoder,
+        (
+            length,
+            elements_to_sum,
+            &input,
+            &residual,
+            Output::new(output),
+            &alpha,
+            eps
+        )
+    );
+    let out_length = length / elements_to_sum;
+    let thread_group_count = MTLSize {
+        width: out_length,
+        height: 1,
+        depth: 1,
+    };
+    let width = std::cmp::min(
+        pipeline.max_total_threads_per_threadgroup(),
+        (elements_to_sum / 2).next_power_of_two(),
+    );
+    let thread_group_size = MTLSize {
+        width,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn call_layer_norm(
     device: &Device,
     ep: impl EncoderProvider,

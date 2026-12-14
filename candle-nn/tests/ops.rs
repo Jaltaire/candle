@@ -380,3 +380,59 @@ test_device!(
 test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
 test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
 test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
+
+fn silu_mul(device: &Device) -> Result<()> {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(42);
+    let gate: Vec<f32> = (0..3 * 1000)
+        .map(|_| rng.random::<f32>() * 8. - 4.)
+        .collect();
+    let up: Vec<f32> = (0..3 * 1000)
+        .map(|_| rng.random::<f32>() * 8. - 4.)
+        .collect();
+    let gate = Tensor::new(gate, device)?.reshape((3, 1000))?;
+    let up = Tensor::new(up, device)?.reshape((3, 1000))?;
+    let fused = candle_nn::ops::silu_mul(&gate, &up)?;
+    let reference = (gate.silu()? * &up)?;
+    assert_eq!(fused.dims(), &[3, 1000]);
+    let diff = (fused - reference)?.abs()?.max_all()?.to_vec0::<f32>()?;
+    assert!(diff < 1e-5, "silu_mul differs from silu then mul by {diff}");
+    let wrong = Tensor::zeros((3, 999), candle::DType::F32, device)?;
+    assert!(candle_nn::ops::silu_mul(&gate, &wrong).is_err());
+    Ok(())
+}
+
+test_device!(silu_mul, silu_mul_cpu, silu_mul_gpu, silu_mul_metal);
+
+fn add_rms_norm(device: &Device) -> Result<()> {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let (rows, hidden) = (37, 2560);
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut random =
+        |n: usize| -> Vec<f32> { (0..n).map(|_| rng.random::<f32>() * 2. - 1.).collect() };
+    let xs = Tensor::new(random(rows * hidden), device)?.reshape((1, rows, hidden))?;
+    let residual = Tensor::new(random(rows * hidden), device)?.reshape((1, rows, hidden))?;
+    let alpha = Tensor::new(random(hidden), device)?;
+    let (sum, normed) = candle_nn::ops::add_rms_norm(&xs, &residual, &alpha, 1e-6)?;
+    let expected_sum = (&xs + &residual)?;
+    let expected_normed = candle_nn::ops::rms_norm(&expected_sum, &alpha, 1e-6)?;
+    assert_eq!(sum.dims(), &[1, rows, hidden]);
+    assert_eq!(normed.dims(), &[1, rows, hidden]);
+    let sum_diff = (sum - expected_sum)?.abs()?.max_all()?.to_vec0::<f32>()?;
+    let normed_diff = (normed - expected_normed)?
+        .abs()?
+        .max_all()?
+        .to_vec0::<f32>()?;
+    assert_eq!(sum_diff, 0.);
+    assert_eq!(normed_diff, 0.);
+    let wrong = Tensor::zeros((1, rows, hidden - 1), candle::DType::F32, device)?;
+    assert!(candle_nn::ops::add_rms_norm(&xs, &wrong, &alpha, 1e-6).is_err());
+    Ok(())
+}
+
+test_device!(
+    add_rms_norm,
+    add_rms_norm_cpu,
+    add_rms_norm_gpu,
+    add_rms_norm_metal
+);

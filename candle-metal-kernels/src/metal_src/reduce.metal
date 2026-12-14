@@ -1109,6 +1109,103 @@ METAL_FUNC void rms_norm(
 }
 
 
+template<
+    typename T,
+    ushort BLOCKSIZE
+>
+METAL_FUNC void add_rms_norm(
+    constant uint &src_numel,
+    constant uint &el_per_block,
+    device const T *src,
+    device const T *residual,
+    device T *dst,
+    device const T *alpha,
+    constant float &eps,
+    threadgroup RMS<float> shared[BLOCKSIZE],
+    threadgroup float &total,
+
+    uint tid [[ thread_index_in_threadgroup ]],
+    uint dst_id [[ threadgroup_position_in_grid ]]
+) {
+    Divide fast_divide;
+    operation<RMSLoadOp<float>, RMS<float>> operate;
+    block_reducer<RMS<float>, RMSReduceOp<float>, BLOCKSIZE> reduce(shared);
+
+    const uint offset = dst_id * el_per_block;
+    const uint stop_idx = min(el_per_block + offset, src_numel);
+    const uint idx = tid + offset;
+
+    RMS<float> value = RMSLoadOp<float>::init();
+    #pragma clang loop unroll(full)
+    for (uint i = idx; i < stop_idx; i += BLOCKSIZE) {
+        T sum = src[i] + residual[i];
+        dst[i] = sum;
+        value = operate(value, sum);
+    }
+    RMS<float> result = RMS<float> { value.count, static_cast<float>(value.sum_sq) };
+
+    result = reduce(result, tid);
+    if (tid == 0) {
+        total = rsqrt(fast_divide(result.sum_sq, float(el_per_block)) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint i = idx; i < stop_idx; i += BLOCKSIZE) {
+        T sum = src[i] + residual[i];
+        T val = sum * static_cast<T>(total);
+        val *= alpha[i - offset];
+        dst[src_numel + i] = val;
+    }
+}
+
+#define add_rms_norm_case(T, N)                         \
+case N: {                                               \
+    threadgroup RMS<float> shared[N];                   \
+    threadgroup float total;                            \
+    add_rms_norm<T, N>(                                 \
+        src_numel,                                      \
+        el_per_block,                                   \
+        src,                                            \
+        residual,                                       \
+        dst,                                            \
+        alpha,                                          \
+        eps,                                            \
+        shared,                                         \
+        total,                                          \
+        tid,                                            \
+        dst_id);                                        \
+    break;                                              \
+}
+
+#define impl_add_rms_norm(NAME, T)                      \
+kernel void NAME(                                       \
+    constant uint &src_numel,                           \
+    constant uint &el_per_block,                        \
+    device const T *src,                                \
+    device const T *residual,                           \
+    device T *dst,                                      \
+    device const T *alpha,                              \
+    constant float &eps,                                \
+    uint tid [[ thread_index_in_threadgroup ]],         \
+    uint dst_id [[ threadgroup_position_in_grid ]],     \
+    uint block_dim [[ threads_per_threadgroup ]]        \
+) {                                                     \
+    switch (max_shared_mem<float>(block_dim)) {         \
+        add_rms_norm_case(T, 1024);                     \
+        add_rms_norm_case(T,  512);                     \
+        add_rms_norm_case(T,  256);                     \
+        add_rms_norm_case(T,  128);                     \
+        add_rms_norm_case(T,   64);                     \
+        add_rms_norm_case(T,   32);                     \
+        add_rms_norm_case(T,   16);                     \
+        add_rms_norm_case(T,    8);                     \
+        add_rms_norm_case(T,    4);                     \
+        add_rms_norm_case(T,    2);                     \
+        add_rms_norm_case(T,    1);                     \
+    }                                                   \
+}
+
 #define rms_norm_case(T, N)                             \
 case N: {                                               \
     threadgroup RMS<float> shared[N];                   \
@@ -1489,6 +1586,8 @@ kernel void FN_NAME_THD( \
 
 impl_rms_norm(rmsnorm_f32, float)
 impl_rms_norm(rmsnorm_f16, half)
+impl_add_rms_norm(add_rmsnorm_f32, float)
+impl_add_rms_norm(add_rmsnorm_f16, half)
 impl_layer_norm(layernorm_f32, float)
 impl_layer_norm(layernorm_f16, half)
 ROPE(rope_f32, rope_i_f32, rope_thd_f32, float)
