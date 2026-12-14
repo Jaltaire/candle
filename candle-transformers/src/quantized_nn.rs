@@ -118,6 +118,13 @@ impl RmsNorm {
     }
 }
 
+impl RmsNorm {
+    pub fn forward_add(&self, x: &Tensor, residual: &Tensor) -> Result<(Tensor, Tensor)> {
+        let _enter = self.span.enter();
+        candle_nn::ops::add_rms_norm(x, residual, &self.weight, self.eps as f32)
+    }
+}
+
 impl Module for RmsNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let _enter = self.span.enter();

@@ -76,9 +76,12 @@ impl MlpWeights {
 impl Module for MlpWeights {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let _enter = self.span.enter();
-        let gate = self.gate_proj.forward(x)?.apply(&self.act_fn)?;
+        let gate = self.gate_proj.forward(x)?;
         let up = self.up_proj.forward(x)?;
-        let gated = (gate * up)?;
+        let gated = match self.act_fn {
+            Activation::Silu => candle_nn::ops::silu_mul(&gate, &up)?,
+            _ => (gate.apply(&self.act_fn)? * up)?,
+        };
         self.down_proj.forward(&gated)
     }
 }
@@ -531,13 +534,21 @@ impl LayerWeights {
         })
     }
 
-    fn forward(&mut self, x: &Tensor, mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let h = self.ln1.forward(x)?;
+    fn forward(
+        &mut self,
+        x: &Tensor,
+        pending: Option<&Tensor>,
+        mask: Option<&Tensor>,
+        offset: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let (x, h) = match pending {
+            Some(pending) => self.ln1.forward_add(x, pending)?,
+            None => (x.clone(), self.ln1.forward(x)?),
+        };
         let h = self.self_attn.forward(&h, mask, offset)?;
-        let x = (x + h)?;
-        let h2 = self.ln2.forward(&x)?;
+        let (x, h2) = self.ln2.forward_add(&x, &h)?;
         let h2 = h2.apply(&self.mlp)?;
-        x + h2
+        Ok((x, h2))
     }
 
     fn clear_kv_cache(&mut self) {
@@ -647,10 +658,17 @@ impl ModelWeights {
                 self.dtype,
             )?)
         };
+        let mut pending: Option<Tensor> = None;
         for layer in &mut self.layers {
-            h = layer.forward(&h, causal_mask.as_ref(), offset)?;
+            let (residual, delta) =
+                layer.forward(&h, pending.as_ref(), causal_mask.as_ref(), offset)?;
+            h = residual;
+            pending = Some(delta);
         }
-        let h = self.norm.forward(&h)?;
+        let h = match pending {
+            Some(pending) => self.norm.forward_add(&h, &pending)?.1,
+            None => self.norm.forward(&h)?,
+        };
         let _enter = self.span_output.enter();
         let last_hidden = h.narrow(1, l - 1, 1)?;
         self.lm_head.forward(&last_hidden)?.squeeze(1)
