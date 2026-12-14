@@ -536,6 +536,7 @@ mod tests {
                 .collect(),
             tensor_infos: Default::default(),
             tensor_data_offset: 0,
+            mapping: None,
         }
     }
 
@@ -625,6 +626,7 @@ mod tests {
             metadata,
             tensor_infos: Default::default(),
             tensor_data_offset: 0,
+            mapping: None,
         }
     }
 

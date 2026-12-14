@@ -6,6 +6,7 @@ use super::{GgmlDType, QTensor};
 use crate::{Context, Device, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub const DEFAULT_ALIGNMENT: u64 = 32;
 
@@ -85,12 +86,7 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
-    pub fn read<R: std::io::Seek + std::io::Read>(
-        &self,
-        reader: &mut R,
-        tensor_data_offset: u64,
-        device: &Device,
-    ) -> Result<QTensor> {
+    fn data_range(&self, tensor_data_offset: u64, file_size: u64) -> Result<(u64, usize)> {
         let tensor_elems = self.shape.elem_count();
         let block_size = self.ggml_dtype.block_size();
         if !tensor_elems.is_multiple_of(block_size) {
@@ -100,13 +96,48 @@ impl TensorInfo {
         }
         let size_in_bytes = tensor_elems / block_size * self.ggml_dtype.type_size();
         let tensor_start = tensor_data_offset.saturating_add(self.offset);
-        let file_size = reader.seek(std::io::SeekFrom::End(0))?;
         let remaining = file_size.saturating_sub(tensor_start);
         if size_in_bytes as u64 > remaining {
             crate::bail!(
                 "tensor needs {size_in_bytes} bytes at offset {tensor_start}, only {remaining} remaining in file"
             )
         }
+        Ok((tensor_start, size_in_bytes))
+    }
+
+    fn read_mapped(
+        &self,
+        mapping: &TensorDataMapping,
+        tensor_data_offset: u64,
+        device: &Device,
+    ) -> Result<QTensor> {
+        let (tensor_start, size_in_bytes) =
+            self.data_range(tensor_data_offset, mapping.mmap.len() as u64)?;
+        let tensor_start = tensor_start as usize;
+        match device {
+            Device::Metal(metal) => QTensor::new(
+                mapping
+                    .metal
+                    .storage(metal, tensor_start, size_in_bytes, self.ggml_dtype)?,
+                self.shape.clone(),
+            ),
+            Device::Cpu | Device::Cuda(_) => super::ggml_file::qtensor_from_ggml(
+                self.ggml_dtype,
+                &mapping.mmap[tensor_start..tensor_start + size_in_bytes],
+                self.shape.dims().to_vec(),
+                device,
+            ),
+        }
+    }
+
+    pub fn read<R: std::io::Seek + std::io::Read>(
+        &self,
+        reader: &mut R,
+        tensor_data_offset: u64,
+        device: &Device,
+    ) -> Result<QTensor> {
+        let file_size = reader.seek(std::io::SeekFrom::End(0))?;
+        let (tensor_start, size_in_bytes) = self.data_range(tensor_data_offset, file_size)?;
         let mut raw_data = vec![0u8; size_in_bytes];
         reader.seek(std::io::SeekFrom::Start(tensor_start))?;
         reader.read_exact(&mut raw_data)?;
@@ -119,12 +150,26 @@ impl TensorInfo {
     }
 }
 
+pub(crate) struct TensorDataMapping {
+    mmap: Arc<memmap2::Mmap>,
+    metal: super::metal::MappedBuffers,
+}
+
+impl std::fmt::Debug for TensorDataMapping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TensorDataMapping")
+            .field("len", &self.mmap.len())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct Content {
     pub magic: VersionedMagic,
     pub metadata: HashMap<String, Value>,
     pub tensor_infos: HashMap<String, TensorInfo>,
     pub tensor_data_offset: u64,
+    pub(crate) mapping: Option<Arc<TensorDataMapping>>,
 }
 
 fn read_string<R: std::io::Read + std::io::Seek>(
@@ -563,7 +608,34 @@ impl Content {
             metadata,
             tensor_infos,
             tensor_data_offset,
+            mapping: None,
         })
+    }
+
+    /// Reads the header of a GGUF file and memory-maps the file for its tensor data.
+    ///
+    /// [`Content::tensor`] then serves every tensor from the mapping and does not use its
+    /// reader. On a Metal device, the tensors are views into one buffer that wraps the mapping
+    /// without copying it, so the weights are not loaded into memory until a kernel reads
+    /// them, and they count as file-backed memory that the system can reclaim. On other
+    /// devices, each tensor is copied out of the mapping.
+    ///
+    /// # Safety
+    ///
+    /// The file must not be modified or truncated while the returned content, or any tensor
+    /// read from it, is alive. See [`memmap2::Mmap::map`].
+    pub unsafe fn read_mapped(file: &std::fs::File) -> Result<Self> {
+        let mmap = Arc::new(unsafe { memmap2::Mmap::map(file)? });
+        let mut content = Self::read(&mut std::io::Cursor::new(&mmap[..]))?;
+        content.mapping = Some(Arc::new(TensorDataMapping {
+            metal: super::metal::MappedBuffers::new(mmap.clone()),
+            mmap,
+        }));
+        Ok(content)
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.mapping.is_some()
     }
 
     pub fn tensor<R: std::io::Seek + std::io::Read>(
@@ -576,7 +648,10 @@ impl Content {
             Some(tensor_info) => tensor_info,
             None => crate::bail!("cannot find tensor info for {name}"),
         };
-        tensor_info.read(reader, self.tensor_data_offset, device)
+        match &self.mapping {
+            Some(mapping) => tensor_info.read_mapped(mapping, self.tensor_data_offset, device),
+            None => tensor_info.read(reader, self.tensor_data_offset, device),
+        }
     }
 }
 

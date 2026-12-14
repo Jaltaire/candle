@@ -2,6 +2,24 @@
 use super::GgmlDType;
 use crate::{Error, MetalDevice, MetalStorage, Result};
 
+pub struct MappedBuffers;
+
+impl MappedBuffers {
+    pub fn new(_: std::sync::Arc<memmap2::Mmap>) -> Self {
+        Self
+    }
+
+    pub fn storage(
+        &self,
+        _: &MetalDevice,
+        _: usize,
+        _: usize,
+        _: GgmlDType,
+    ) -> Result<super::QStorage> {
+        Err(Error::NotCompiledWithMetalSupport)
+    }
+}
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
