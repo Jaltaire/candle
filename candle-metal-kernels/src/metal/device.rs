@@ -4,7 +4,7 @@ use crate::{
 use objc2::{rc::Retained, runtime::AnyObject, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCompileOptions, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice};
-use std::{ffi::c_void, ptr};
+use std::{ffi::c_void, ptr, sync::Mutex};
 
 /// Metal device type classification based on Apple Silicon architecture.
 ///
@@ -99,6 +99,50 @@ impl Device {
                     "Buffer".to_string(),
                 ))
         }
+    }
+
+    /// Creates a buffer over the given memory without copying it.
+    ///
+    /// `owner` is moved into the buffer's deallocator and dropped once Metal releases the
+    /// buffer, which happens only after every command buffer that uses it has completed.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be aligned to the system page size, `length` must be a non-zero multiple
+    /// of the page size, and the `length` bytes at `pointer` must stay mapped, and must not be
+    /// written by anything other than this buffer, for as long as `owner` is alive.
+    pub unsafe fn new_buffer_with_bytes_no_copy<O: Send + 'static>(
+        &self,
+        pointer: *mut c_void,
+        length: usize,
+        options: MTLResourceOptions,
+        owner: O,
+    ) -> Result<Buffer, MetalKernelError> {
+        let pointer = ptr::NonNull::new(pointer)
+            .ok_or_else(|| MetalKernelError::InvalidInput("Null pointer".to_string()))?;
+        let owner = Mutex::new(Some(owner));
+        let deallocator = block2::RcBlock::new(move |_: ptr::NonNull<c_void>, _: usize| {
+            if let Ok(mut owner) = owner.lock() {
+                owner.take();
+            }
+        });
+        unsafe {
+            self.as_ref()
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pointer,
+                    length,
+                    options,
+                    Some(&deallocator),
+                )
+                .map(Buffer::new)
+                .ok_or(MetalKernelError::FailedToCreateResource(
+                    "Buffer".to_string(),
+                ))
+        }
+    }
+
+    pub fn max_buffer_length(&self) -> usize {
+        self.as_ref().maxBufferLength()
     }
 
     pub fn new_library_with_source(
