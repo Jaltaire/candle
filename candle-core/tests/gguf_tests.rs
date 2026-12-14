@@ -232,3 +232,121 @@ fn mapped_tensor_matmuls_like_the_copied_one() {
 
     std::fs::remove_file(&path).unwrap();
 }
+
+#[cfg(feature = "metal")]
+fn write_tensors(dtypes: &[(GgmlDType, (usize, usize))]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "candle-gguf-mapped-{}-{}-metal.gguf",
+        std::process::id(),
+        next_tag()
+    ));
+    let tensors: Vec<(String, QTensor)> = dtypes
+        .iter()
+        .enumerate()
+        .map(|(i, (dtype, shape))| {
+            let src = Tensor::rand(-1f32, 1f32, *shape, &Device::Cpu).unwrap();
+            (format!("w{i}"), QTensor::quantize(&src, *dtype).unwrap())
+        })
+        .collect();
+    let named: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let mut file = std::fs::File::create(&path).unwrap();
+    gguf_file::write(&mut file, &[], &named).unwrap();
+    path
+}
+
+#[cfg(feature = "metal")]
+const METAL_TENSORS: [(GgmlDType, (usize, usize)); 5] = [
+    (GgmlDType::F32, (3, 64)),
+    (GgmlDType::F16, (5, 64)),
+    (GgmlDType::Q8_0, (7, 64)),
+    (GgmlDType::Q4K, (9, 256)),
+    (GgmlDType::Q6K, (11, 512)),
+];
+
+/// On Metal the mapped tensors are views into no-copy buffers over the mapping. Every one of
+/// them, at whatever offset the file put it, has to read like the copied tensor.
+#[cfg(feature = "metal")]
+#[test]
+fn mapped_tensors_match_the_copied_ones_metal() {
+    let dev = Device::new_metal(0).unwrap();
+    let path = write_tensors(&METAL_TENSORS);
+    let mut file = std::fs::File::open(&path).unwrap();
+    let copied_content = Content::read(&mut file).unwrap();
+    let (content, map) = unsafe { Content::from_mmap(&path).unwrap() };
+    let ids = Tensor::new(&[0u32, 2, 1], &dev).unwrap();
+    for (i, (_, (_, cols))) in METAL_TENSORS.iter().enumerate() {
+        let name = format!("w{i}");
+        let copied = copied_content.tensor(&mut file, &name, &dev).unwrap();
+        let mapped = content.tensor_mapped(&map, &name, &dev).unwrap();
+        assert_eq!(
+            copied.data().unwrap().as_ref(),
+            mapped.data().unwrap().as_ref()
+        );
+        assert_eq!(
+            copied.dequantize(&dev).unwrap().to_vec2::<f32>().unwrap(),
+            mapped.dequantize(&dev).unwrap().to_vec2::<f32>().unwrap()
+        );
+        assert_eq!(
+            copied.embedding(&ids).unwrap().to_vec2::<f32>().unwrap(),
+            mapped.embedding(&ids).unwrap().to_vec2::<f32>().unwrap()
+        );
+        let copied = QMatMul::from_qtensor(copied).unwrap();
+        let mapped = QMatMul::from_qtensor(mapped).unwrap();
+        for rows in [1, 9] {
+            let xs = Tensor::rand(-1f32, 1f32, (rows, *cols), &dev).unwrap();
+            assert_eq!(
+                copied.forward(&xs).unwrap().to_vec2::<f32>().unwrap(),
+                mapped.forward(&xs).unwrap().to_vec2::<f32>().unwrap()
+            );
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The no-copy buffer owns a reference to the mapping, so a mapped tensor stays usable after
+/// the caller drops the mapping and removes the file.
+#[cfg(feature = "metal")]
+#[test]
+fn mapped_tensor_outlives_its_mapping_metal() {
+    let dev = Device::new_metal(0).unwrap();
+    let path = write_tensors(&METAL_TENSORS);
+    let copied = {
+        let mut file = std::fs::File::open(&path).unwrap();
+        let content = Content::read(&mut file).unwrap();
+        content.tensor(&mut file, "w4", &dev).unwrap()
+    };
+    let mapped = {
+        let (content, map) = unsafe { Content::from_mmap(&path).unwrap() };
+        content.tensor_mapped(&map, "w4", &dev).unwrap()
+    };
+    std::fs::remove_file(&path).unwrap();
+    let xs = Tensor::rand(-1f32, 1f32, (1, 512), &dev).unwrap();
+    let a = QMatMul::from_qtensor(copied).unwrap().forward(&xs).unwrap();
+    let b = QMatMul::from_qtensor(mapped).unwrap().forward(&xs).unwrap();
+    assert_eq!(a.to_vec2::<f32>().unwrap(), b.to_vec2::<f32>().unwrap());
+}
+
+/// A range past the mapping or that is not a whole number of blocks is an error.
+#[cfg(feature = "metal")]
+#[test]
+fn mapped_metal_range_is_checked() {
+    let dev = Device::new_metal(0).unwrap();
+    let Device::Metal(metal) = &dev else {
+        unreachable!()
+    };
+    let path = write_one_tensor("w", GgmlDType::Q4K, (2, 512));
+    let (content, map) = unsafe { Content::from_mmap(&path).unwrap() };
+    let info = content.tensor_infos.get("w").unwrap();
+    let start = (content.tensor_data_offset + info.offset) as usize;
+    let size = info.shape.elem_count() / info.ggml_dtype.block_size() * info.ggml_dtype.type_size();
+    let load = |range: std::ops::Range<usize>| {
+        candle_core::quantized::metal::load_mapped(metal, map.clone(), range, info.ggml_dtype)
+    };
+    assert!(load(start..start + size - 1).is_err());
+    assert!(load(start..map.len() + 1).is_err());
+    assert!(load(start..start).is_err());
+    let storage = load(start..start + size).unwrap();
+    let qtensor = QTensor::new(storage, info.shape.clone()).unwrap();
+    assert_eq!(qtensor.storage_size_in_bytes(), size);
+    std::fs::remove_file(&path).unwrap();
+}

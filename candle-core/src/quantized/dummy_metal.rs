@@ -2,6 +2,15 @@
 use super::GgmlDType;
 use crate::{Error, MetalDevice, MetalStorage, Result};
 
+pub fn load_mapped(
+    _: &MetalDevice,
+    _: std::sync::Arc<memmap2::Mmap>,
+    _: std::ops::Range<usize>,
+    _: GgmlDType,
+) -> Result<super::QStorage> {
+    Err(Error::NotCompiledWithMetalSupport)
+}
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,

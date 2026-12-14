@@ -117,6 +117,46 @@ impl Device {
             ))
     }
 
+    /// Like [`Self::new_buffer_with_bytes_no_copy`], but `owner` is moved into the buffer's
+    /// deallocator and dropped only when Metal releases the buffer, which is after every
+    /// command buffer that uses it has completed.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be page aligned, `length` a non-zero multiple of the page size, and the
+    /// `length` bytes at `pointer` must stay mapped and unmodified for as long as `owner` lives.
+    pub unsafe fn new_buffer_with_bytes_no_copy_owned<O: Send + 'static>(
+        &self,
+        pointer: *const c_void,
+        length: usize,
+        options: MTLResourceOptions,
+        owner: O,
+    ) -> Result<Buffer, MetalKernelError> {
+        let pointer = ptr::NonNull::new(pointer as *mut c_void)
+            .ok_or_else(|| MetalKernelError::InvalidInput("Null pointer".to_string()))?;
+        let owner = std::sync::Mutex::new(Some(owner));
+        let deallocator = block2::RcBlock::new(move |_: ptr::NonNull<c_void>, _: usize| {
+            if let Ok(mut owner) = owner.lock() {
+                owner.take();
+            }
+        });
+        self.as_ref()
+            .newBufferWithBytesNoCopy_length_options_deallocator(
+                pointer,
+                length,
+                options,
+                Some(&deallocator),
+            )
+            .map(Buffer::new)
+            .ok_or(MetalKernelError::FailedToCreateResource(
+                "Buffer".to_string(),
+            ))
+    }
+
+    pub fn max_buffer_length(&self) -> usize {
+        self.as_ref().maxBufferLength()
+    }
+
     pub fn new_library_with_source(
         &self,
         source: &str,

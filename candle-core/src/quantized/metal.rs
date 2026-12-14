@@ -1,6 +1,6 @@
 use super::{GgmlDType, QStorage};
 use crate::backend::BackendStorage;
-use crate::{DType, Layout, MetalDevice, MetalStorage, Result, Shape, D};
+use crate::{DType, Layout, MetalDevice, MetalError, MetalStorage, Result, Shape, D};
 use candle_metal_kernels::metal::Buffer;
 use std::sync::Arc;
 
@@ -320,6 +320,7 @@ impl QMetalStorage {
             hidden * self.dtype.type_size() / self.dtype.block_size(),
             ids_len,
             &self.buffer,
+            self.offset,
             ids.buffer(),
             ids_l.start_offset() * DType::U32.size_in_bytes(),
             &dst,
@@ -509,6 +510,53 @@ impl QMetalStorage {
         self.device.flush_and_wait_current()?;
         Ok(read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()))
     }
+}
+
+/// Wraps `range` of a memory-mapped file as quantized storage without copying it.
+///
+/// The bytes are read in place through a no-copy buffer that covers the pages holding
+/// `range`, and the buffer keeps `map` alive until Metal releases it.
+pub fn load_mapped(
+    device: &MetalDevice,
+    map: Arc<memmap2::Mmap>,
+    range: std::ops::Range<usize>,
+    dtype: GgmlDType,
+) -> Result<QStorage> {
+    if range.start > range.end || range.end > map.len() {
+        crate::bail!(
+            "the mapped range {range:?} does not fit in a mapping of {} bytes",
+            map.len()
+        )
+    }
+    let length = range.end - range.start;
+    if length == 0 || !length.is_multiple_of(dtype.type_size()) {
+        crate::bail!("the mapped range of {length} bytes is not a whole number of {dtype:?} blocks")
+    }
+    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|page_size| *page_size > 0)
+        .ok_or_else(|| crate::Error::Msg("the system page size is unavailable".to_string()))?;
+    if !(map.as_ptr() as usize).is_multiple_of(page_size) {
+        crate::bail!("the mapping does not start on a page boundary")
+    }
+    let first_page = range.start / page_size * page_size;
+    let end = range.end.next_multiple_of(page_size);
+    let buffer = unsafe {
+        device.device().new_buffer_with_bytes_no_copy_owned(
+            map.as_ptr().add(first_page).cast(),
+            end - first_page,
+            candle_metal_kernels::RESOURCE_OPTIONS,
+            map.clone(),
+        )
+    }
+    .map_err(MetalError::from)?;
+    Ok(QStorage::Metal(QMetalStorage::from_buffer(
+        Arc::new(buffer),
+        range.start - first_page,
+        length,
+        device.clone(),
+        dtype,
+    )))
 }
 
 pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(

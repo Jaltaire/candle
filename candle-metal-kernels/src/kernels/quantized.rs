@@ -294,6 +294,7 @@ pub fn call_quantized_get_rows(
     row_stride: usize,
     ids_len: usize,
     src: &Buffer,
+    src_offset: usize,
     ids: &Buffer,
     ids_offset: usize,
     dst: &Buffer,
@@ -340,7 +341,7 @@ pub fn call_quantized_get_rows(
     set_params!(
         encoder,
         (
-            src,
+            (src, src_offset),
             (ids, ids_offset),
             Output::new(dst),
             hidden_size as i64,

@@ -125,9 +125,10 @@ impl TensorInfo {
 
     /// The same tensor as [`Self::read`], borrowed from `map` instead of copied.
     ///
-    /// On the CPU the storage keeps the mapping alive and reads its pages on first use, so
-    /// the weights stay in the page cache instead of anonymous memory; other devices still
-    /// copy, since the bytes have to be uploaded anyway.
+    /// On the CPU and on Metal the storage keeps the mapping alive and reads its pages on first
+    /// use, so the weights stay in the page cache instead of anonymous memory; on Metal the
+    /// GPU reads them through a no-copy buffer, as unified memory allows. CUDA still copies,
+    /// since the bytes have to be uploaded anyway.
     pub fn read_mapped(
         &self,
         map: &Arc<memmap2::Mmap>,
@@ -147,16 +148,25 @@ impl TensorInfo {
                 map.len().saturating_sub(tensor_start)
             ),
         };
-        if !device.is_cpu() {
-            return super::ggml_file::qtensor_from_ggml(
+        let storage = match device {
+            Device::Cpu => {
+                QStorage::from_mapped(map.clone(), tensor_start..tensor_end, self.ggml_dtype)?
+            }
+            Device::Metal(metal) => super::metal::load_mapped(
+                metal,
+                map.clone(),
+                tensor_start..tensor_end,
                 self.ggml_dtype,
-                &map[tensor_start..tensor_end],
-                self.shape.dims().to_vec(),
-                device,
-            );
-        }
-        let storage =
-            QStorage::from_mapped(map.clone(), tensor_start..tensor_end, self.ggml_dtype)?;
+            )?,
+            Device::Cuda(_) => {
+                return super::ggml_file::qtensor_from_ggml(
+                    self.ggml_dtype,
+                    &map[tensor_start..tensor_end],
+                    self.shape.dims().to_vec(),
+                    device,
+                )
+            }
+        };
         QTensor::new(storage, self.shape.clone())
     }
 }

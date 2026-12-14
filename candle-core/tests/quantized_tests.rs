@@ -1842,3 +1842,37 @@ fn qmetalstorage_from_buffer_view_matches_owned_buffer() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+#[test]
+fn qmetalstorage_from_buffer_view_embeds_like_owned_buffer() -> Result<()> {
+    use candle_core::quantized::{metal::QMetalStorage, QStorage, QTensor};
+
+    let device = Device::new_metal(0)?;
+    let metal_device = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => unreachable!(),
+    };
+    let dtype = GgmlDType::Q4K;
+    let (rows, cols) = (6usize, dtype.block_size());
+    let src = Tensor::rand(-1f32, 1f32, (rows, cols), &device)?;
+    let canonical = QTensor::quantize(&src, dtype)?;
+    let raw_bytes: Vec<u8> = canonical.data()?.to_vec();
+    let ids = Tensor::new(&[4u32, 0, 5], &device)?;
+    let expected = canonical.embedding(&ids)?.to_vec2::<f32>()?;
+    for front_padding in [0usize, 4096] {
+        let mut combined = vec![0xABu8; front_padding];
+        combined.extend_from_slice(&raw_bytes);
+        let shared_buffer = metal_device.new_buffer_with_data(&combined)?;
+        let storage = QMetalStorage::from_buffer(
+            shared_buffer,
+            front_padding,
+            raw_bytes.len(),
+            metal_device.clone(),
+            dtype,
+        );
+        let view = QTensor::new(QStorage::Metal(storage), (rows, cols))?;
+        assert_eq!(view.embedding(&ids)?.to_vec2::<f32>()?, expected);
+    }
+    Ok(())
+}
