@@ -142,6 +142,16 @@ impl RotaryEmbedding {
         Ok((q_embed, k_embed))
     }
 
+    /// Apply RoPE (q, k shape: B x L x H x D)
+    pub fn apply_thd(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
+        let (_, seq_len, _, _) = q.dims4()?;
+        let cos = self.cos.narrow(0, offset, seq_len)?.to_dtype(q.dtype())?;
+        let sin = self.sin.narrow(0, offset, seq_len)?.to_dtype(q.dtype())?;
+        let q_embed = candle_nn::rotary_emb::rope_thd(&q.contiguous()?, &cos, &sin)?;
+        let k_embed = candle_nn::rotary_emb::rope_thd(&k.contiguous()?, &cos, &sin)?;
+        Ok((q_embed, k_embed))
+    }
+
     /// Zero-allocation cos/sin slices for a single position.
     #[inline]
     pub fn cos_sin_at(&self, pos: usize) -> (&[f32], &[f32]) {
@@ -272,13 +282,17 @@ impl AttentionWeights {
     }
 
     fn forward(&mut self, x: &Tensor, attn_mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let _enter = self.span_attn.enter();
+        let _enter = self.span_attn.clone().entered();
         let (b, l, _) = x.dims3()?;
 
         // QKV projections
         let q = self.q_proj.forward(x)?;
         let k = self.k_proj.forward(x)?;
         let v = self.v_proj.forward(x)?;
+
+        if self.metal_cache.is_some() {
+            return self.forward_metal(&q, &k, &v, b, l, offset);
+        }
 
         let q = q
             .reshape((b, l, self.num_heads, self.head_dim))?
@@ -388,35 +402,6 @@ impl AttentionWeights {
                 let ctx = ctx.transpose(1, 2)?;
                 ctx.reshape((b, l, self.hidden_size))?.apply(&self.o_proj)
             }
-        } else if let Some(cache) = self.metal_cache.as_mut() {
-            // Metal: append to the in-place cache and run the fused SDPA kernel. It
-            // handles grouped-query attention natively, so K and V are never widened
-            // to every query head, and no (heads x q x kv) score matrix is built.
-            // The cache is kept in f16: half the memory and bandwidth of f32, which
-            // matters most at long context, with no loss the model can notice.
-            let out_dtype = q.dtype();
-            let (k, v) = cache.append(
-                &k.to_dtype(METAL_KV_DTYPE)?.contiguous()?,
-                &v.to_dtype(METAL_KV_DTYPE)?.contiguous()?,
-            )?;
-            let q = q.to_dtype(METAL_KV_DTYPE)?.contiguous()?;
-            let scale = 1.0 / (self.head_dim as f32).sqrt();
-            let mask = match attn_mask {
-                Some(m) if l > 1 => {
-                    let kv_len = k.dim(2)?;
-                    Some(m.to_dtype(METAL_KV_DTYPE)?.broadcast_as((
-                        b,
-                        self.num_heads,
-                        l,
-                        kv_len,
-                    ))?)
-                }
-                _ => None,
-            };
-            let ctx = candle_nn::ops::sdpa(&q, &k, &v, mask.as_ref(), false, scale, 1.0)?
-                .to_dtype(out_dtype)?;
-            let ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
-            self.o_proj.forward(&ctx)
         } else {
             // Standard matmul attention (no flash)
             let (k, v) = self.kv_cache.as_mut().unwrap().append(&k, &v)?;
@@ -440,6 +425,44 @@ impl AttentionWeights {
             let reshaped_ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
             self.o_proj.forward(&reshaped_ctx)
         }
+    }
+
+    fn forward_metal(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        b: usize,
+        l: usize,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let q = self
+            .q_norm
+            .forward(&q.reshape((b, l, self.num_heads, self.head_dim))?)?;
+        let k = self
+            .k_norm
+            .forward(&k.reshape((b, l, self.num_kv_heads, self.head_dim))?)?;
+        let v = v.reshape((b, l, self.num_kv_heads, self.head_dim))?;
+        let (q, k) = self.rotary_emb.apply_thd(&q, &k, offset)?;
+        let q = q.to_dtype(METAL_KV_DTYPE)?.transpose(1, 2)?;
+        let k = k.transpose(1, 2)?.to_dtype(METAL_KV_DTYPE)?.contiguous()?;
+        let v = v.transpose(1, 2)?.to_dtype(METAL_KV_DTYPE)?.contiguous()?;
+        // Metal: append to the in-place cache and run the fused SDPA kernel. It
+        // handles grouped-query attention natively, so K and V are never widened
+        // to every query head, and no (heads x q x kv) score matrix is built.
+        // The cache is kept in f16: half the memory and bandwidth of f32, which
+        // matters most at long context, with no loss the model can notice.
+        let Some(cache) = self.metal_cache.as_mut() else {
+            candle::bail!("the Metal attention path needs its KV cache")
+        };
+        let (k, v) = cache.append(&k, &v)?;
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        let ctx = candle_nn::ops::sdpa(&q, &k, &v, None, l > 1, scale, 1.0)?;
+        let ctx = ctx
+            .transpose(1, 2)?
+            .to_dtype(DType::F32)?
+            .reshape((b, l, self.hidden_size))?;
+        self.o_proj.forward(&ctx)
     }
 
     fn clear_kv_cache(&mut self) {
@@ -613,7 +636,7 @@ impl ModelWeights {
         let (_b, l) = input.dims2()?;
         let mut h = self.embed_tokens.embedding(input)?;
         // Skip mask materialization when using CPU flash attention
-        let causal_mask = if l == 1 || self.device.is_cpu() {
+        let causal_mask = if l == 1 || self.device.is_cpu() || self.device.is_metal() {
             None
         } else {
             Some(crate::utils::build_additive_causal_mask(
